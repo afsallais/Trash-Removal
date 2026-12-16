@@ -1,0 +1,5 @@
+{
+  "name": "chore-alerts",
+  "private": true,
+  "dependencies": { "firebase-admin": "^13.4.0" }
+}

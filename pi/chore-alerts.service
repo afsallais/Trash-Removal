@@ -1,0 +1,19 @@
+[Unit]
+Description=Send chore board trash alerts
+Wants=network-online.target
+After=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+ExecStart=@NODE@ /opt/chore-alerts/listen.js
+WorkingDirectory=/opt/chore-alerts
+# Only this service can read the key, and it runs as a throwaway user with no other access.
+LoadCredential=key.json:/etc/chore-alerts/key.json
+DynamicUser=yes
+ProtectHome=read-only
+NoNewPrivileges=yes
+Restart=always
+RestartSec=15
+
+[Install]
+WantedBy=multi-user.target

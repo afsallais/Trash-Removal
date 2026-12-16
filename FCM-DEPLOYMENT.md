@@ -2,9 +2,13 @@
 
 This folder adds Firebase Cloud Functions for the existing dashboard.
 
+## Instant and free: a Raspberry Pi
+
+See [pi/README.md](pi/README.md). This is the recommended sender.
+
 ## No-Blaze option: GitHub Actions poller
 
-The workflow at `.github/workflows/fcm-poll.yml` checks pending trash-full alerts every five minutes and sends them through FCM. It can send while recipients have closed the webpage, provided their browser/device supports background web push and is online. GitHub's schedule can be delayed, so delivery is not instant or guaranteed to happen exactly at the five-minute mark.
+The workflow at `.github/workflows/fcm-poll.yml` checks pending trash-full alerts every five minutes and sends them through FCM. It can send while recipients have closed the webpage, provided their browser/device supports background web push and is online. In practice GitHub runs the schedule only a few times a day, so treat this as a backup.
 
 To enable it without deploying Cloud Functions:
 

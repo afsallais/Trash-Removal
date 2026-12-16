@@ -1,8 +1,9 @@
 /**
- * GitHub Actions fallback for Spark projects.
+ * Sends pending trash-full alerts through FCM from a trusted environment.
  *
- * Runs on a schedule, finds pending trash-full alerts, and sends FCM messages
- * from a trusted environment. Never put the service-account key in the repo.
+ * Run directly, it checks once and exits: the GitHub Actions fallback.
+ * listen.js reuses it to send each alert as soon as it appears.
+ * Never put the service-account key in the repo.
  */
 const { initializeApp, cert } = require("firebase-admin/app");
 const { getFirestore, FieldValue, Timestamp } = require("firebase-admin/firestore");
@@ -84,13 +85,14 @@ async function removeInvalidTokens(records, responses) {
   await Promise.all(deletions);
 }
 
-async function sendAlert(alertDoc) {
+/** Returns "sent", "no_recipients", "failed", "locked" (another sender has it) or "ignored". */
+async function sendAlert(alertDoc, messaging = getMessaging()) {
   const alert = alertDoc.data() || {};
-  if (alert.type !== "trash_full" || alert.status !== "pending") return;
+  if (alert.type !== "trash_full" || alert.status !== "pending") return "ignored";
   const personIndex = Number(alert.dutyPersonIndex);
   if (!Number.isFinite(personIndex)) {
     console.error("Skipping alert with invalid dutyPersonIndex:", alertDoc.id);
-    return;
+    return "ignored";
   }
 
   const alertId = alertDoc.id;
@@ -112,8 +114,9 @@ async function sendAlert(alertDoc) {
           sentAt: jobData.finishedAt || FieldValue.serverTimestamp(),
         },
       }, { merge: true });
+      return jobData.status;
     }
-    return;
+    return "locked";
   }
 
   const records = await getDeviceRecords(personIndex);
@@ -127,7 +130,7 @@ async function sendAlert(alertDoc) {
       push: { status: "no_recipients", recipientTokens: [], sentAt: FieldValue.serverTimestamp() },
     }, { merge: true });
     console.log("Alert has no registered recipient devices:", alertId);
-    return;
+    return "no_recipients";
   }
 
   const sentTokens = [];
@@ -136,7 +139,7 @@ async function sendAlert(alertDoc) {
     for (const batch of chunks(records, 500)) {
       const title = "🗑️ Trash is full";
       const body = `You are on trash duty${dueDate ? ` for ${dueDate}` : ""}. Please take it out.`;
-      const response = await getMessaging().sendEachForMulticast({
+      const response = await messaging.sendEachForMulticast({
         tokens: batch.map((record) => record.token),
         notification: { title, body },
         data: {
@@ -146,7 +149,12 @@ async function sendAlert(alertDoc) {
           eventId: `alert-${alertId}`,
         },
         webpush: {
+          headers: { Urgency: "high" },
           notification: { title, body, tag: `alert-${alertId}`, renotify: false },
+        },
+        apns: {
+          headers: { "apns-priority": "10" },
+          payload: { aps: { sound: "default" } },
         },
       });
       response.responses.forEach((item, index) => {
@@ -170,6 +178,7 @@ async function sendAlert(alertDoc) {
       },
     }, { merge: true });
     console.log("Processed trash alert:", alertId, "successful deliveries:", sentTokens.length);
+    return sentTokens.length ? "sent" : "failed";
   } catch (error) {
     await jobRef.set({
       status: "failed",
@@ -195,7 +204,11 @@ async function main() {
   console.log("Pending trash-full alerts checked:", processed);
 }
 
-main().catch((error) => {
-  console.error("Push poller failed:", error.message);
-  process.exitCode = 1;
-});
+module.exports = { PROJECT_ID, sendAlert };
+
+if (require.main === module) {
+  main().catch((error) => {
+    console.error("Push poller failed:", error.message);
+    process.exitCode = 1;
+  });
+}

@@ -1,0 +1,40 @@
+name: Test alert sender
+
+on:
+  push:
+    paths: ["functions/**", "pi/**", ".github/workflows/test-alerts.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-java@v5
+        with: { distribution: temurin, java-version: "21" }
+      - uses: actions/setup-node@v5
+        with: { node-version: "20" }
+      - run: npm install --no-audit --no-fund
+        working-directory: functions
+      - name: Send alerts against a Firestore emulator
+        working-directory: functions/test
+        run: npx --yes firebase-tools@14 emulators:exec --project demo-trash --only firestore "node --test listen.test.js"
+      - name: Install it the way the Pi does
+        run: |
+          # A made-up key: enough to install and start, never able to sign in.
+          node -e '
+            const { privateKey } = require("crypto").generateKeyPairSync("rsa", { modulusLength: 2048 });
+            console.log(JSON.stringify({ type: "service_account", project_id: "trash-removal-27506", client_email: "test@example.com",
+              private_key: privateKey.export({ type: "pkcs8", format: "pem" }) }))' > key.json
+          sudo env PATH="$PATH" WAIT=5 bash pi/install.sh key.json && { echo "A made-up key should not connect"; exit 1; }
+          [ "$(sudo stat -c '%a %U' /etc/chore-alerts/key.json)" = "600 root" ]
+          systemctl is-enabled chore-alerts
+          sudo journalctl -u chore-alerts --no-pager | tail -20
+          # It must have read the key and reached Google, not died on a missing file or module.
+          ! sudo journalctl -u chore-alerts --no-pager | grep -E "Cannot find module|ENOENT|SyntaxError|EACCES"
+          sudo bash pi/install.sh --remove
+          [ ! -e /opt/chore-alerts ] && [ ! -e /etc/chore-alerts ]
