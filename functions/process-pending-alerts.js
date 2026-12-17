@@ -1,7 +1,7 @@
 /**
  * GitHub Actions fallback for Spark projects.
  *
- * Runs on a schedule, finds pending trash-full alerts, and sends FCM messages
+ * Runs on a schedule, finds pending trash-full alerts and cost reminders, and sends FCM messages
  * from a trusted environment. Never put the service-account key in the repo.
  */
 const { initializeApp, cert } = require("firebase-admin/app");
@@ -84,7 +84,7 @@ async function removeInvalidTokens(records, responses) {
   await Promise.all(deletions);
 }
 
-async function sendAlert(alertDoc) {
+async function sendAlert(alertDoc, messaging = getMessaging()) {
   const alert = alertDoc.data() || {};
   if (alert.type !== "trash_full" || alert.status !== "pending") return;
   const personIndex = Number(alert.dutyPersonIndex);
@@ -136,7 +136,7 @@ async function sendAlert(alertDoc) {
     for (const batch of chunks(records, 500)) {
       const title = "🗑️ Trash is full";
       const body = `You are on trash duty${dueDate ? ` for ${dueDate}` : ""}. Please take it out.`;
-      const response = await getMessaging().sendEachForMulticast({
+      const response = await messaging.sendEachForMulticast({
         tokens: batch.map((record) => record.token),
         notification: { title, body },
         data: {
@@ -148,6 +148,8 @@ async function sendAlert(alertDoc) {
         webpush: {
           notification: { title, body, tag: `alert-${alertId}`, renotify: false },
         },
+        // The category gives the iPhone app's notification a "Mark as done" button.
+        apns: { payload: { aps: { sound: "default", category: "TRASH" } } },
       });
       response.responses.forEach((item, index) => {
         if (item.success) sentTokens.push(batch[index].token);
@@ -181,6 +183,48 @@ async function sendAlert(alertDoc) {
   }
 }
 
+/** A reminder from the iPhone app to pay a shared cost. One document is one reminder. */
+async function sendCostReminder(doc, messaging = getMessaging()) {
+  const nudge = doc.data() || {};
+  if (nudge.type !== "cost_reminder" || nudge.status !== "pending") return;
+  const finish = (status, extra = {}) => doc.ref.set({
+    status, ...extra, lockedAt: FieldValue.delete(), updatedAt: FieldValue.serverTimestamp(),
+  }, { merge: true });
+
+  const createdAt = nudge.createdAt instanceof Timestamp ? nudge.createdAt.toMillis() : 0;
+  const valid = Number.isInteger(nudge.toIndex) && Number.isInteger(nudge.cents) && nudge.cents > 0;
+  // An old reminder may have been paid by now.
+  if (!valid || Date.now() - createdAt > 24 * 60 * 60 * 1000) return finish("expired");
+
+  // Two runs at once must not remind twice.
+  const claimed = await getFirestore().runTransaction(async (tx) => {
+    const now = (await tx.get(doc.ref)).data() || {};
+    const lockedAt = now.lockedAt instanceof Timestamp ? now.lockedAt.toMillis() : 0;
+    if (now.status !== "pending" || Date.now() - lockedAt < LOCK_MILLIS) return false;
+    tx.update(doc.ref, { lockedAt: FieldValue.serverTimestamp() });
+    return true;
+  });
+  if (!claimed) return;
+
+  const records = await getDeviceRecords(nudge.toIndex);
+  if (!records.length) return finish("no_recipients");
+  const from = asString(nudge.fromName, "A flatmate").slice(0, 40);
+  const title = "💶 Shared costs";
+  const body = `${from} is waiting for €${(nudge.cents / 100).toFixed(2)}.`;
+  const response = await messaging.sendEachForMulticast({
+    tokens: records.slice(0, 500).map((record) => record.token),
+    notification: { title, body },
+    data: { type: "cost_reminder", eventId: `nudge-${doc.id}` },
+    webpush: { notification: { title, body, tag: `nudge-${doc.id}`, renotify: false } },
+    apns: { payload: { aps: { sound: "default" } } },
+  });
+  await removeInvalidTokens(records, response.responses);
+  const sentCount = response.responses.filter((item) => item.success).length;
+  // Left pending when nothing got through, so the next run tries again.
+  await finish(sentCount ? "sent" : "pending", { sentCount });
+  console.log("Processed cost reminder, successful deliveries:", sentCount);
+}
+
 async function main() {
   init();
   const alerts = await getFirestore().collection("alerts")
@@ -193,9 +237,24 @@ async function main() {
     processed += 1;
   }
   console.log("Pending trash-full alerts checked:", processed);
+
+  const nudges = await getFirestore().collection("nudges").where("status", "==", "pending").get();
+  for (const doc of nudges.docs) {
+    try {
+      await sendCostReminder(doc);
+    } catch (error) {
+      console.error("Failed to send a cost reminder:", error.message);
+      process.exitCode = 1;
+    }
+  }
+  console.log("Pending cost reminders checked:", nudges.size);
 }
 
-main().catch((error) => {
-  console.error("Push poller failed:", error.message);
-  process.exitCode = 1;
-});
+module.exports = { sendAlert, sendCostReminder };
+
+if (require.main === module) {
+  main().catch((error) => {
+    console.error("Push poller failed:", error.message);
+    process.exitCode = 1;
+  });
+}

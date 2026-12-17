@@ -1,0 +1,25 @@
+name: Test alert sender
+
+on:
+  push:
+    paths: ["functions/**", ".github/workflows/test-sender.yml"]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-java@v5
+        with: { distribution: temurin, java-version: "21" }
+      - uses: actions/setup-node@v5
+        with: { node-version: "20" }
+      - run: npm install --no-audit --no-fund
+        working-directory: functions
+      - run: |
+          node make-rules.js
+          npx --yes firebase-tools@14 emulators:exec --project demo-trash --only firestore "node --test sender.test.js"
+        working-directory: functions/test
