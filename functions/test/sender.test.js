@@ -49,6 +49,28 @@ test("a cost reminder reaches only the person who owes, once", async () => {
   assert.equal((await ref.get()).data().status, "sent");
 });
 
+test("the Android app gets plain data, other devices a ready-made notification, and results stay matched", async () => {
+  await db.doc("devices/c").set({ token: "c", personIndex: 0, dataOnly: true });
+  await db.doc("devices/d").set({ token: "d", personIndex: 0 });
+  const sent = [], gone = { success: false, error: { code: "messaging/registration-token-not-registered" } };
+  const fcm = { sendEachForMulticast: async (m) => { sent.push(m); return { responses: m.tokens.map((t) => t === "d" ? gone : { success: true }) }; } };
+  const ref = db.doc("alerts/x");
+  await ref.set({ type: "trash_full", status: "pending", dutyPersonIndex: 0, dueDate: "2026-12-20" });
+  await sendAlert(await ref.get(), fcm);
+  const android = sent.find((m) => m.tokens.includes("c")), rest = sent.find((m) => m.tokens.includes("a"));
+  assert.deepEqual(android.tokens, ["c"]);
+  assert.equal(android.notification, undefined);
+  assert.equal(android.android.priority, "high");
+  assert.equal(android.data.type, "trash_full");
+  assert.equal(android.data.dueDate, "2026-12-20");
+  assert.ok(android.data.title && android.data.body);
+  assert.deepEqual(rest.tokens.sort(), ["a", "d"]);
+  assert.ok(rest.notification.title);
+  assert.equal((await db.doc("devices/d").get()).exists, false);
+  assert.equal((await db.doc("devices/c").get()).exists, true);
+  assert.deepEqual((await ref.get()).data().push.recipientTokens.sort(), ["a", "c"]);
+});
+
 test("a failed reminder is tried again; old, broken and unreachable ones are closed", async () => {
   const ref = db.doc("nudges/x"), fcm = fakeMessaging();
   await ref.set(nudge());

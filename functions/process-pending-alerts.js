@@ -41,10 +41,29 @@ async function getDeviceRecords(personIndex) {
     const token = asString(data.token || doc.id).trim();
     if (token && !seen.has(token)) {
       seen.add(token);
-      records.push({ ref: doc.ref, token });
+      records.push({ ref: doc.ref, token, dataOnly: data.dataOnly === true });
     }
   });
   return records;
+}
+
+/**
+ * Sends one message to each device and returns the responses in the same order as `records`.
+ * The Android app draws its own notifications, which lets them have buttons, so it gets plain data.
+ */
+async function sendToDevices(records, message, messaging) {
+  const responses = new Array(records.length);
+  const { title, body } = message.notification;
+  const { notification, webpush, apns, ...rest } = message;
+  const plain = { ...rest, data: { ...message.data, title, body }, android: { priority: "high" } };
+  for (const dataOnly of [false, true]) {
+    const places = records.map((_, i) => i).filter((i) => records[i].dataOnly === dataOnly);
+    for (const batch of chunks(places, 500)) {
+      const result = await messaging.sendEachForMulticast({ ...(dataOnly ? plain : message), tokens: batch.map((i) => records[i].token) });
+      batch.forEach((place, i) => { responses[place] = result.responses[i]; });
+    }
+  }
+  return responses;
 }
 
 async function claimJob(jobId, metadata) {
@@ -136,8 +155,7 @@ async function sendAlert(alertDoc, messaging = getMessaging()) {
     for (const batch of chunks(records, 500)) {
       const title = "🗑️ Trash is full";
       const body = `You are on trash duty${dueDate ? ` for ${dueDate}` : ""}. Please take it out.`;
-      const response = await messaging.sendEachForMulticast({
-        tokens: batch.map((record) => record.token),
+      const responses = await sendToDevices(batch, {
         notification: { title, body },
         data: {
           type: "trash_full",
@@ -150,11 +168,11 @@ async function sendAlert(alertDoc, messaging = getMessaging()) {
         },
         // The category gives the iPhone app's notification a "Mark as done" button.
         apns: { payload: { aps: { sound: "default", category: "TRASH" } } },
-      });
-      response.responses.forEach((item, index) => {
+      }, messaging);
+      responses.forEach((item, index) => {
         if (item.success) sentTokens.push(batch[index].token);
       });
-      await removeInvalidTokens(batch, response.responses);
+      await removeInvalidTokens(batch, responses);
     }
 
     await jobRef.set({
@@ -211,15 +229,14 @@ async function sendCostReminder(doc, messaging = getMessaging()) {
   const from = asString(nudge.fromName, "A flatmate").slice(0, 40);
   const title = "💶 Shared costs";
   const body = `${from} is waiting for €${(nudge.cents / 100).toFixed(2)}.`;
-  const response = await messaging.sendEachForMulticast({
-    tokens: records.slice(0, 500).map((record) => record.token),
+  const responses = await sendToDevices(records, {
     notification: { title, body },
     data: { type: "cost_reminder", eventId: `nudge-${doc.id}` },
     webpush: { notification: { title, body, tag: `nudge-${doc.id}`, renotify: false } },
     apns: { payload: { aps: { sound: "default" } } },
-  });
-  await removeInvalidTokens(records, response.responses);
-  const sentCount = response.responses.filter((item) => item.success).length;
+  }, messaging);
+  await removeInvalidTokens(records, responses);
+  const sentCount = responses.filter((item) => item.success).length;
   // Left pending when nothing got through, so the next run tries again.
   await finish(sentCount ? "sent" : "pending", { sentCount });
   console.log("Processed cost reminder, successful deliveries:", sentCount);
